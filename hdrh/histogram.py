@@ -195,17 +195,69 @@ class HdrHistogram():
         '''Record a new value into the histogram and correct for
         coordinated omission if needed
 
+        The value is recorded and, when it is greater than the expected
+        interval, the values that would have been sampled had the interval
+        been respected are recorded as well: value - expected_interval,
+        value - 2 * expected_interval, ... down to the smallest value that
+        is still >= expected_interval. This is the same set of samples that
+        the Java and C implementations of HdrHistogram record, so the total
+        count, the per-bucket counts and the derived statistics match.
+
+        Missing values are accumulated per histogram bucket instead of one
+        sample at a time, so the cost is bounded by the number of buckets
+        crossed and does not grow with the number of implicit samples.
+
         Args:
             value: the value to record (must be in the valid range)
             expected_interval: the expected interval between 2 value samples
-            count: incremental count (defaults to 1)
+                (an integer; no correction is applied if it is <= 0)
+            count: incremental count (defaults to 1), applied to the value
+                and to each implicitly recorded sample
         '''
-        while True:
-            if not self.record_value(value, count):
-                return False
-            if value <= expected_interval or expected_interval <= 0:
-                return True
-            value -= expected_interval
+        if not self.record_value(value, count):
+            return False
+
+        expected_interval = int(expected_interval)
+        # The correction works on integer values, like the Java and C
+        # implementations which record integer values.
+        recorded_value = int(value)
+        if expected_interval <= 0 or recorded_value <= expected_interval:
+            return True
+
+        # Missing samples are recorded_value - expected_interval down to and
+        # including the last one that is still >= expected_interval.
+        missing_count = (recorded_value - expected_interval) // expected_interval
+        lowest_missing_value = recorded_value - missing_count * expected_interval
+
+        # Accumulate the missing samples bucket by bucket. The samples are an
+        # arithmetic progression with a step of expected_interval, so the
+        # number of samples that fall into a given bucket is computed
+        # directly rather than iterating over each sample.
+        lowest_index = self._counts_index_for(lowest_missing_value)
+        highest_index = self._counts_index_for(recorded_value)
+        counts = self.counts
+        for index in range(lowest_index, highest_index + 1):
+            # Values in [bucket_lowest, bucket_highest) map to this counter.
+            bucket_lowest = self.get_value_from_index(index)
+            bucket_highest = self.get_value_from_index(index + 1)
+
+            # Sample k (recorded_value - k * interval) is in this bucket when
+            # bucket_lowest <= sample < bucket_highest, and k ranges from 1 to
+            # missing_count.
+            first_k = (recorded_value - bucket_highest + expected_interval) // \
+                expected_interval
+            if first_k < 1:
+                first_k = 1
+            last_k = (recorded_value - bucket_lowest) // expected_interval
+            if last_k > missing_count:
+                last_k = missing_count
+            if last_k >= first_k:
+                counts[index] += count * (last_k - first_k + 1)
+
+        # Every missing sample lands in exactly one of the buckets above.
+        self.total_count += count * missing_count
+        self.min_value = min(self.min_value, lowest_missing_value)
+        return True
 
     def get_count_at_index(self, index):
         if index >= self.counts_len:

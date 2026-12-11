@@ -26,6 +26,7 @@ import datetime
 import io
 import os
 import struct
+import time
 import zlib
 import sys
 
@@ -133,6 +134,132 @@ def test_record_value():
     histogram.record_value(TEST_VALUE_LEVEL)
     assert histogram.get_count_at_value(TEST_VALUE_LEVEL) == 1
     assert histogram.get_total_count() == 1
+
+def record_reference_corrected_value(histogram, value, expected_interval, count=1):
+    """Record the samples a corrected recording must produce.
+
+    This is the sample set the Java and C implementations record: the value
+    itself then value - interval, value - 2 * interval, ... as long as the
+    sample is still >= expected_interval. It is deliberately written one
+    sample at a time so it can be used as an oracle for the optimized
+    implementation.
+    """
+    assert histogram.record_value(value, count)
+    value = int(value)
+    expected_interval = int(expected_interval)
+    if expected_interval <= 0 or value <= expected_interval:
+        return
+    sample = value - expected_interval
+    while sample >= expected_interval:
+        assert histogram.record_value(sample, count)
+        sample -= expected_interval
+
+def counts_array(histogram):
+    return [histogram.get_count_at_index(index) for index in range(histogram.counts_len)]
+
+def assert_same_content(histogram, reference):
+    assert histogram.get_total_count() == reference.get_total_count()
+    assert histogram.get_min_value() == reference.get_min_value()
+    assert histogram.get_max_value() == reference.get_max_value()
+    assert counts_array(histogram) == counts_array(reference)
+    assert histogram.get_mean_value() == reference.get_mean_value()
+    assert histogram.get_stddev() == reference.get_stddev()
+    for percentile in (0.0, 10.0, 25.0, 50.0, 75.0, 90.0, 99.0, 99.9, 100.0):
+        assert histogram.get_value_at_percentile(percentile) == \
+            reference.get_value_at_percentile(percentile)
+
+@pytest.mark.basic
+def test_record_corrected_value_samples():
+    # 105 with a 10 interval is recorded as 105, 95, 85, ..., 15: ten samples.
+    # The old loop also recorded 5, which is below the interval and is not part
+    # of the samples HdrHistogram (Java/C) records.
+    histogram = HdrHistogram(LOWEST, HIGHEST, SIGNIFICANT)
+    histogram.record_corrected_value(105, 10)
+    assert histogram.get_total_count() == 10
+    assert histogram.values_are_equivalent(histogram.get_min_value(), 15)
+    assert histogram.values_are_equivalent(histogram.get_max_value(), 105)
+    assert histogram.get_count_at_value(5) == 0
+
+    reference = HdrHistogram(LOWEST, HIGHEST, SIGNIFICANT)
+    record_reference_corrected_value(reference, 105, 10)
+    assert_same_content(histogram, reference)
+
+@pytest.mark.basic
+def test_record_corrected_value_count():
+    # count applies to the value and to every implicitly recorded sample.
+    histogram = HdrHistogram(LOWEST, HIGHEST, SIGNIFICANT)
+    histogram.record_corrected_value(105, 10, 7)
+    reference = HdrHistogram(LOWEST, HIGHEST, SIGNIFICANT)
+    record_reference_corrected_value(reference, 105, 10, 7)
+    assert histogram.get_total_count() == 70
+    assert_same_content(histogram, reference)
+
+@pytest.mark.basic
+def test_record_corrected_value_no_correction():
+    histogram = HdrHistogram(LOWEST, HIGHEST, SIGNIFICANT)
+    # value <= interval: no sample is missing
+    assert histogram.record_corrected_value(100, 100)
+    assert histogram.get_total_count() == 1
+    # interval <= 0: correction disabled
+    assert histogram.record_corrected_value(100, 0)
+    assert histogram.record_corrected_value(100, -10)
+    assert histogram.get_total_count() == 3
+    # out of range value: not recorded, returns False
+    small = HdrHistogram(1, 1000, 4)
+    assert small.record_corrected_value(32768, 10) is False
+    assert small.get_total_count() == 0
+    assert small.get_max_value() == 0
+
+@pytest.mark.basic
+@pytest.mark.parametrize('lowest,highest,figures,value,interval', [
+    (1, 4095, 1, 105, 10),
+    (1, 4095, 1, 199, 100),
+    (1, 4095, 1, 200, 100),
+    (1, 4095, 1, 4095, 7),
+    (8, 32767, 2, 12345, 7),
+    (8, 32767, 2, 30000, 300),
+    (64, 1000000, 2, 99999, 300),
+    (64, 1000000, 2, 1000000, 997),
+    (1, 1000000, 3, 1000000, 997),
+    (1, 3600 * 1000 * 1000, 3, 100000000, 10000),
+])
+def test_record_corrected_value_matches_reference(lowest, highest, figures,
+                                                  value, interval):
+    histogram = HdrHistogram(lowest, highest, figures)
+    reference = HdrHistogram(lowest, highest, figures)
+    histogram.record_corrected_value(value, interval)
+    record_reference_corrected_value(reference, value, interval)
+    assert_same_content(histogram, reference)
+
+@pytest.mark.basic
+def test_record_corrected_value_matches_c_histogram():
+    # The C implementation built this histogram with the standard corrected
+    # recording test data. Counts, stats and encoding must be identical.
+    histogram = load_corrected_histogram()
+    reference = HdrHistogram(LOWEST, HIGHEST, SIGNIFICANT)
+    reference.decode_and_add(ENCODE_SAMPLES_HDRHISTOGRAM_C[1])
+    assert_same_content(histogram, reference)
+    assert histogram.equals(reference)
+    assert histogram.encode() == reference.encode()
+
+@pytest.mark.basic
+def test_record_corrected_value_cost_is_bounded():
+    # Large values with small intervals imply millions of samples; recording
+    # them must not iterate over each sample. The timings are deliberately
+    # generous to stay robust on slow CI machines.
+    histogram = HdrHistogram(1, 3600 * 1000 * 1000, 3)
+    start = time.perf_counter()
+    histogram.record_corrected_value(100000000, 100)
+    elapsed = time.perf_counter() - start
+    assert histogram.get_total_count() == 1000000
+    assert elapsed < 0.1
+
+    histogram = HdrHistogram(1, 3600 * 1000 * 1000, 3)
+    start = time.perf_counter()
+    histogram.record_corrected_value(3600000000, 1)
+    elapsed = time.perf_counter() - start
+    assert histogram.get_total_count() == 3600000000
+    assert elapsed < 1.0
 
 @pytest.mark.basic
 def test_highest_equivalent_value():

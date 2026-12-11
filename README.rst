@@ -66,6 +66,15 @@ use the corrected version of that method (example when the expected interval is
 
      histogram.record_corrected_value(latency, 10)
 
+This records the latency and, if it is greater than the expected interval, the
+values that would have been sampled had the interval been respected
+(latency - 10, latency - 20, ... down to the smallest value that is still
+>= 10). This is the same set of samples the Java and C implementations of
+HdrHistogram record, so counts and statistics match theirs. The cost of the
+correction depends on the number of histogram buckets spanned, not on the
+number of implicitly recorded samples, so a single very large latency does not
+stall the recording.
+
 At any time, the histogram can be queried to return any property, such as getting
 the total number of values recorded or the value at a given percentile:
 
