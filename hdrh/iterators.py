@@ -29,6 +29,48 @@ import math
 class HdrConcurrentModificationException(Exception):
     pass
 
+def get_target_count_at_percentile(percentile, total_count):
+    '''Return the smallest count of recorded values that covers at least the
+    requested percentile.
+
+    Coverage is expressed as ``100.0 * count / total_count``, the exact
+    expression used when reporting a percentile for an iteration value. This
+    makes the reported coverage of a returned value always >= the requested
+    percentile, and makes a query for a percentile reported by an iterator
+    select the same value as the iterator did.
+
+    Args:
+        percentile: a float in [0.0..100.0]
+        total_count: the number of recorded values
+    Returns:
+        the target count (int) in [1..total_count]
+    '''
+    if total_count <= 0:
+        return 1
+    if percentile <= 0.0:
+        return 1
+    if percentile >= 100.0:
+        return total_count
+
+    # The exact rational rounded up count is at most one count away from the
+    # answer; adjust for floating point rounding in the coverage expression
+    # so the result is the smallest count whose reported coverage reaches the
+    # requested percentile.
+    numerator, denominator = float(percentile).as_integer_ratio()
+    count_at_percentile = -((-numerator * total_count) // (denominator * 100))
+    if count_at_percentile < 1:
+        count_at_percentile = 1
+    elif count_at_percentile > total_count:
+        count_at_percentile = total_count
+
+    while count_at_percentile > 1 and \
+            (100.0 * (count_at_percentile - 1)) / total_count >= percentile:
+        count_at_percentile -= 1
+    while count_at_percentile < total_count and \
+            (100.0 * count_at_percentile) / total_count < percentile:
+        count_at_percentile += 1
+    return count_at_percentile
+
 class HdrIterationValue():
     '''Class of the values returned by each iterator
     '''
@@ -319,8 +361,11 @@ class PercentileIterator(AbstractHdrIterator):
     def reached_iteration_level(self):
         if self.count_at_this_value == 0:
             return False
-        current_percentile = (100.0 * self.total_count_to_current_index) / self.total_count
-        return current_percentile >= self.percentile_to_iterate_to
+        # Select the same bucket as the single and bulk percentile queries by
+        # comparing cumulative counts against the shared coverage target.
+        target = get_target_count_at_percentile(self.percentile_to_iterate_to,
+                                                self.total_count)
+        return self.total_count_to_current_index >= target
 
     def get_percentile_iterated_to(self):
         return self.percentile_to_iterate_to

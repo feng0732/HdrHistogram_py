@@ -27,6 +27,7 @@ from hdrh.iterators import RecordedIterator
 from hdrh.iterators import PercentileIterator
 from hdrh.iterators import LinearIterator
 from hdrh.iterators import LogIterator
+from hdrh.iterators import get_target_count_at_percentile
 from hdrh.codec import HdrHistogramEncoder
 
 def get_bucket_count(value, subb_count, unit_mag):
@@ -261,31 +262,52 @@ class HdrHistogram():
         return next_non_equivalent_value - 1
 
     def get_target_count_at_percentile(self, percentile):
-        requested_percentile = min(percentile, 100.0)
-        count_at_percentile = int(((requested_percentile * self.total_count / 100)) + 0.5)
-        return max(count_at_percentile, 1)
+        '''Return the smallest count of recorded values whose cumulative
+        coverage is at least the requested percentile.
 
-    def get_value_at_percentile(self, percentile):
-        '''Get the value for a given percentile
+        Coverage is evaluated as ``100.0 * count / total_count``, the same
+        expression used when reporting the percentile of an iteration value.
+        This guarantees that the value returned for a percentile covers at
+        least that percentile and that every reporting path agrees.
+
+        A percentile of 0 (or an empty histogram) maps to a target of 1,
+        which keeps the historical behavior of returning the first recorded
+        value.
 
         Args:
             percentile: a float in [0.0..100.0]
         Returns:
-            the value for the given percentile
+            the target count (int)
+        '''
+        return get_target_count_at_percentile(percentile, self.total_count)
+
+    def get_value_at_percentile(self, percentile):
+        '''Get the value for a given percentile
+
+        Returns the highest equivalent value of the first recorded bucket
+        whose cumulative coverage reaches the requested percentile. The
+        fraction of recorded values that are <= the returned value is
+        therefore always at least the requested percentile (for percentiles
+        greater than 0).
+
+        Args:
+            percentile: a float in [0.0..100.0]
+        Returns:
+            the value for the given percentile (0 if the histogram is empty)
         '''
         count_at_percentile = self.get_target_count_at_percentile(percentile)
         total = 0
         for index in range(self.counts_len):
             total += self.get_count_at_index(index)
             if total >= count_at_percentile:
-                value_at_index = self.get_value_from_index(index)
-                if percentile:
-                    return self.get_highest_equivalent_value(value_at_index)
-                return self.get_lowest_equivalent_value(value_at_index)
+                return self.get_highest_equivalent_value(self.get_value_from_index(index))
         return 0
 
     def get_percentile_to_value_dict(self, percentile_list):
         '''A faster alternative to query values for a list of percentiles.
+
+        Results are guaranteed to match get_value_at_percentile() for every
+        requested percentile.
 
         Args:
             percentile_list: a list of percentiles in any order, dups will be ignored
@@ -294,35 +316,24 @@ class HdrHistogram():
             a dict of percentile values indexed by the percentile
         '''
         result = {}
-        total = 0
-        percentile_list_index = 0
-        count_at_percentile = 0
-        # remove dups and sort
-        percentile_list = list(set(percentile_list))
-        percentile_list.sort()
+        if not percentile_list:
+            return result
+        # remove dups and sort, percentiles above 100 are not reported
+        targets = [(self.get_target_count_at_percentile(percentile), percentile)
+                   for percentile in sorted(set(percentile_list)) if percentile <= 100]
+        if not targets:
+            return result
 
+        total = 0
+        target_index = 0
         for index in range(self.counts_len):
             total += self.get_count_at_index(index)
-            while True:
-                # recalculate target based on next requested percentile
-                if not count_at_percentile:
-                    if percentile_list_index == len(percentile_list):
-                        return result
-                    percentile = percentile_list[percentile_list_index]
-                    percentile_list_index += 1
-                    if percentile > 100:
-                        return result
-                    count_at_percentile = self.get_target_count_at_percentile(percentile)
-
-                if total >= count_at_percentile:
-                    value_at_index = self.get_value_from_index(index)
-                    if percentile:
-                        result[percentile] = self.get_highest_equivalent_value(value_at_index)
-                    else:
-                        result[percentile] = self.get_lowest_equivalent_value(value_at_index)
-                    count_at_percentile = 0
-                else:
-                    break
+            while target_index < len(targets) and total >= targets[target_index][0]:
+                result[targets[target_index][1]] = \
+                    self.get_highest_equivalent_value(self.get_value_from_index(index))
+                target_index += 1
+            if target_index == len(targets):
+                break
         return result
 
     def get_total_count(self):

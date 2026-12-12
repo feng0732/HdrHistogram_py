@@ -26,6 +26,7 @@ import datetime
 import io
 import os
 import struct
+import time
 import zlib
 import sys
 
@@ -123,7 +124,9 @@ def test_large_numbers():
     histogram.record_value(20000000)
     histogram.record_value(30000000)
     assert histogram.values_are_equivalent(20000000, histogram.get_value_at_percentile(50.0))
-    assert histogram.values_are_equivalent(30000000, histogram.get_value_at_percentile(83.33))
+    # 83.33% of 3 samples requires the 3rd (largest) sample: the bucket
+    # covering only 2/3 (66.7%) does not reach the requested percentile.
+    assert histogram.values_are_equivalent(100000000, histogram.get_value_at_percentile(83.33))
     assert histogram.values_are_equivalent(100000000, histogram.get_value_at_percentile(83.34))
     assert histogram.values_are_equivalent(100000000, histogram.get_value_at_percentile(99.0))
 
@@ -338,6 +341,95 @@ def test_perc_value_list():
     histogram = load_histogram()
     res = {90: 1000, 99.999: 100007935}
     assert histogram.get_percentile_to_value_dict(res.keys()) == res
+
+
+def get_covered_percent(histogram, value):
+    '''Percentage of recorded values <= value, using bucket boundaries.'''
+    covered = 0
+    for index in range(histogram.counts_len):
+        index_value = histogram.get_highest_equivalent_value(
+            histogram.get_value_from_index(index))
+        if index_value > value:
+            break
+        covered += histogram.get_count_at_index(index)
+    return (100.0 * covered) / histogram.get_total_count()
+
+
+def build_multi_bucket_histogram():
+    '''Histogram with samples spread across several buckets of uneven size.'''
+    histogram = HdrHistogram(1, 1000000, 3)
+    for value, count in ((10, 4), (20, 3), (30, 2), (1000, 1), (70000, 5)):
+        histogram.record_value(value, count)
+    return histogram
+
+
+@pytest.mark.basic
+def test_percentile_coverage_never_below_requested():
+    '''The value reported for a percentile must cover at least that
+    percentage of the recorded values, across sample counts, ranges, and
+    bucket precisions.'''
+    configs = [(1, 4095, 1), (8, 32767, 2), (1, 1000000, 3),
+               (20000000, 100000000, 5)]
+    percentiles = [0.1, 1, 5, 25, 30, 33.3, 50, 66.7, 75, 83.33, 90,
+                   99, 99.9, 99.99, 99.999, 100]
+    for lowest, highest, figures in configs:
+        for total_samples in (1, 2, 3, 7, 10, 100, 1001):
+            histogram = HdrHistogram(lowest, highest, figures)
+            for sample in range(total_samples):
+                # vary values so samples land in distinct buckets
+                histogram.record_value(
+                    lowest + ((sample * 7919) % (highest - lowest)))
+            for percentile in percentiles:
+                value = histogram.get_value_at_percentile(percentile)
+                covered = get_covered_percent(histogram, value)
+                assert covered >= percentile, \
+                    (lowest, highest, figures, total_samples, percentile,
+                     value, covered)
+
+
+@pytest.mark.basic
+def test_percentile_queries_are_consistent():
+    '''Single, bulk and iterator percentile reporting must agree.'''
+    histogram = build_multi_bucket_histogram()
+    percentiles = [0, 1, 10, 33.3, 50, 66.7, 83.33, 99, 99.9, 100]
+    bulk = histogram.get_percentile_to_value_dict(percentiles)
+    for percentile in percentiles:
+        single = histogram.get_value_at_percentile(percentile)
+        assert single == bulk[percentile], (percentile, single, bulk[percentile])
+
+    # every level reported by the percentile iterator selects the same value
+    # when queried directly, whether the requested level or the coverage of
+    # the reported iteration value is used.
+    for item in histogram.get_percentile_iterator(5):
+        single = histogram.get_value_at_percentile(item.percentile_level_iterated_to)
+        assert item.value_iterated_to == single, \
+            (item.percentile_level_iterated_to, item.value_iterated_to, single)
+        assert item.value_iterated_to == \
+            histogram.get_value_at_percentile(item.percentile)
+
+
+@pytest.mark.basic
+def test_percentile_bulk_matches_single_for_999_levels():
+    '''Bulk lookup of 999 percentiles agrees with single lookups and stays
+    fast.'''
+    histogram = build_multi_bucket_histogram()
+    percentiles = [i / 10.0 for i in range(1, 1000)]
+    start = time.perf_counter()
+    bulk = histogram.get_percentile_to_value_dict(percentiles)
+    elapsed = time.perf_counter() - start
+    for percentile in percentiles:
+        assert bulk[percentile] == histogram.get_value_at_percentile(percentile)
+    assert len(bulk) == 999
+    assert elapsed < 0.018, 'bulk percentile lookup took %.4fs' % elapsed
+
+
+@pytest.mark.basic
+def test_empty_histogram_percentiles():
+    histogram = HdrHistogram(LOWEST, HIGHEST, SIGNIFICANT)
+    assert histogram.get_value_at_percentile(0) == 0
+    assert histogram.get_value_at_percentile(99.99) == 0
+    # an empty histogram reports no bucket, keeping the historical contract
+    assert histogram.get_percentile_to_value_dict([0, 50, 99.99]) == {}
 
 @pytest.mark.basic
 def test_invalid_significant_figures():
@@ -914,13 +1006,14 @@ def test_get_value_at_percentile():
     histogram.record_value(1)
     histogram.record_value(2)
     assert histogram.get_value_at_percentile(50.0) == 1
-    assert histogram.get_value_at_percentile(50.00000000000001) == 1
-    # assert histogram.get_value_at_percentile(50.0000000000001) == 2
+    # Any request above 50% must cover more than half the samples, so the
+    # first sample (which covers exactly 50%) is not enough.
+    assert histogram.get_value_at_percentile(50.00000000000001) == 2
     histogram.record_value(2)
     histogram.record_value(2)
     histogram.record_value(2)
-    # val = histogram.get_value_at_percentile(25)
-    # assert histogram.get_value_at_percentile(25) == 2
+    # 25% and 30% of 5 samples both need 2 samples (40% coverage)
+    assert histogram.get_value_at_percentile(25) == 2
     assert histogram.get_value_at_percentile(30) == 2
 
 def test_dump():
