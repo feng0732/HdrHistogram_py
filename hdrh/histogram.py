@@ -112,6 +112,15 @@ class HdrHistogram():
         self.total_count = 0
         self.counts_len = (self.bucket_count + 1) * (self.sub_bucket_count // 2)
         self.word_size = word_size
+        # Highest value a single counter can hold. ctypes silently wraps narrow
+        # unsigned counters on assignment, so overflow has to be detected
+        # explicitly before adding. For 64-bit counters the limit is 2**62 - 1:
+        # the V2 wire format zigzag-encodes positive counters into a signed
+        # 64-bit value, so values above 2**62 - 1 do not survive a round trip.
+        # Capping here guarantees every recorded histogram encodes and decodes
+        # back without changing the sample count.
+        self.max_counter_value = min((1 << (8 * word_size)) - 1,
+                                     (1 << 62) - 1)
 
         if hdr_payload:
             payload = hdr_payload.payload
@@ -172,25 +181,78 @@ class HdrHistogram():
         sub_bucket_index = self._get_sub_bucket_index(value, bucket_index)
         return self._counts_index(bucket_index, sub_bucket_index)
 
+    def _check_counter_capacity(self, counts_index, count):
+        '''Validate that adding count to a counter will not overflow it.
+
+        This performs no mutation, so callers can validate a whole set of
+        additions before applying any of them.
+
+        Args:
+            counts_index: index of the counter that would be updated
+            count: the amount that would be added to the counter
+        Exception:
+            ValueError if count is negative
+            OverflowError if the resulting counter value would not fit
+        '''
+        if count < 0:
+            raise ValueError('count cannot be negative')
+        current = self.get_count_at_index(counts_index)
+        if current + count > self.max_counter_value:
+            raise OverflowError('%d-bit counter overflow at index %d: %d + %d > %d' %
+                                (8 * self.word_size, counts_index,
+                                 current, count, self.max_counter_value))
+
+    def _record_counts(self, additions):
+        '''Atomically add several (counts_index, count) pairs to the counters.
+
+        Every addition is validated before any counter is modified, so if
+        one of them overflows the histogram is left untouched.
+
+        Args:
+            additions: iterable of (counts_index, count) pairs
+        Exception:
+            ValueError if a count is negative
+            IndexError if a counts_index is out of range
+            OverflowError if any counter would overflow
+        '''
+        merged = {}
+        for counts_index, count in additions:
+            if count < 0:
+                raise ValueError('count cannot be negative')
+            if (counts_index < 0) or (self.counts_len <= counts_index):
+                raise IndexError('Counts index out of range: %d' % counts_index)
+            merged[counts_index] = merged.get(counts_index, 0) + count
+        for counts_index, count in merged.items():
+            self._check_counter_capacity(counts_index, count)
+        for counts_index, count in merged.items():
+            if count:
+                self.counts[counts_index] += count
+
     def record_value(self, value, count=1):
         '''Record a new value into the histogram
 
         Args:
             value: the value to record (must be in the valid range)
             count: incremental count (defaults to 1)
+        Returns:
+            True if the value was recorded, False if it was out of range
+        Exception:
+            ValueError if count is negative
+            OverflowError if the counter for this value would overflow,
+                in which case the histogram is left untouched
         '''
         if value < 0:
             return False
         counts_index = self._counts_index_for(value)
         if (counts_index < 0) or (self.counts_len <= counts_index):
             return False
+        self._check_counter_capacity(counts_index, count)
         self.counts[counts_index] += count
         self.total_count += count
         self.min_value = min(self.min_value, value)
         self.max_value = max(self.max_value, value)
         return True
 
-    # pylint: disable=inconsistent-return-statements
     def record_corrected_value(self, value, expected_interval, count=1):
         '''Record a new value into the histogram and correct for
         coordinated omission if needed
@@ -199,13 +261,39 @@ class HdrHistogram():
             value: the value to record (must be in the valid range)
             expected_interval: the expected interval between 2 value samples
             count: incremental count (defaults to 1)
+        Exception:
+            ValueError if count is negative
+            OverflowError if any counter would overflow, in which case the
+                histogram is left untouched
         '''
+        if count < 0:
+            raise ValueError('count cannot be negative')
+        # collect the values that need to be recorded first so that an
+        # overflow on a later (corrected) value rolls back the whole call
+        recorded_values = []
+        current_value = value
+        complete = True
         while True:
-            if not self.record_value(value, count):
-                return False
-            if value <= expected_interval or expected_interval <= 0:
-                return True
-            value -= expected_interval
+            if current_value < 0:
+                complete = False
+                break
+            counts_index = self._counts_index_for(current_value)
+            if (counts_index < 0) or (self.counts_len <= counts_index):
+                complete = False
+                break
+            recorded_values.append((current_value, counts_index))
+            if current_value <= expected_interval or expected_interval <= 0:
+                break
+            current_value -= expected_interval
+        self._record_counts((counts_index, count)
+                            for _, counts_index in recorded_values)
+        if recorded_values:
+            self.total_count += count * len(recorded_values)
+            self.min_value = min(self.min_value,
+                                 min(recorded_value for recorded_value, _ in recorded_values))
+            self.max_value = max(self.max_value,
+                                 max(recorded_value for recorded_value, _ in recorded_values))
+        return complete
 
     def get_count_at_index(self, index):
         if index >= self.counts_len:
@@ -512,30 +600,64 @@ class HdrHistogram():
         return self.tag
 
     def add(self, other_hist):
+        '''Add the counts of another histogram to this one.
+
+        The addition is atomic: the counters, total count and min/max values
+        are only updated after every counter addition has been validated, so
+        when an OverflowError is raised the histogram is unchanged.
+
+        Exception:
+            IndexError if other_hist contains values out of this range
+            OverflowError if a counter would not fit, in which case this
+                histogram is left untouched
+        '''
         highest_recordable_value = \
             self.get_highest_equivalent_value(self.get_value_from_index(self.counts_len - 1))
         if highest_recordable_value < other_hist.get_max_value():
             raise IndexError("The other histogram includes values that do not fit %d < %d" %
                              (highest_recordable_value, other_hist.get_max_value()))
 
+        # Compute the merged counters before touching anything so an overflow
+        # leaves this histogram in its pre-add state.
         if (self.bucket_count == other_hist.bucket_count) and \
            (self.sub_bucket_count == other_hist.sub_bucket_count) and \
            (self.unit_magnitude == other_hist.unit_magnitude) and \
            (self.word_size == other_hist.word_size):
-
-            # do an in-place addition of one array to another
+            # The counters are laid out identically: let the C helper add them
+            # in place. It validates every counter before writing any, so a
+            # failure leaves the destination untouched, and it enforces this
+            # histogram's counter limit (which may be narrower than the source
+            # histogram's word size allows).
             self.encoder.add(other_hist.encoder)
-
-            self.total_count += other_hist.get_total_count()
-            self.max_value = max(self.max_value, other_hist.get_max_value())
-            self.min_value = min(self.get_min_value(), other_hist.get_min_value())
+            if other_hist.get_total_count():
+                new_min_value = min(self.min_value, other_hist.get_min_value())
+                new_max_value = max(self.max_value, other_hist.get_max_value())
+            else:
+                new_min_value = self.min_value
+                new_max_value = self.max_value
         else:
             # Arrays are not a direct match, so we can't just stream through and add them.
-            # Instead, go through the array and add each non-zero value found at it's proper value:
+            # Instead, go through the array and add each non-zero value found at it's proper
+            # value:
+            additions = []
+            new_min_value = self.min_value
+            new_max_value = self.max_value
             for index in range(other_hist.counts_len):
                 other_count = other_hist.get_count_at_index(index)
                 if other_count > 0:
-                    self.record_value(other_hist.get_value_from_index(index), other_count)
+                    value = other_hist.get_value_from_index(index)
+                    counts_index = self._counts_index_for(value)
+                    if (counts_index < 0) or (self.counts_len <= counts_index):
+                        raise IndexError("The other histogram includes values that do not fit")
+                    additions.append((counts_index, other_count))
+                    # mirror record_value() so min/max track recorded values
+                    new_min_value = min(new_min_value, value)
+                    new_max_value = max(new_max_value, value)
+            self._record_counts(additions)
+
+        self.min_value = min(self.min_value, new_min_value)
+        self.max_value = max(self.max_value, new_max_value)
+        self.total_count += other_hist.get_total_count()
 
         self.start_time_stamp_msec = \
             min(self.start_time_stamp_msec, other_hist.start_time_stamp_msec)
@@ -555,6 +677,8 @@ class HdrHistogram():
             HdrLengthException:
                 the decompressed size is too small for the HdrPayload structure
                 or is not aligned or is too large for the passed payload class
+            OverflowError if a counter would not fit, in which case this
+                histogram is left untouched
             zlib.error:
                 in case of zlib decompression error
         '''

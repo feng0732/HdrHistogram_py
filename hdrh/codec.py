@@ -354,10 +354,18 @@ class HdrHistogramEncoder():
         return hdr_payload
 
     def add(self, other_encoder):
+        '''Add the counters of another encoder's array into this one.
+
+        The C helper validates every counter before modifying any, so on
+        OverflowError the destination array is left untouched. The histogram's
+        maximum counter value is passed so that limits tighter than the counter
+        word size (e.g. what the V2 format can represent) are enforced too.
+        '''
         add_array(addressof(self.get_counts()),
                   addressof(other_encoder.get_counts()),
                   self.histogram.counts_len,
-                  self.histogram.word_size)
+                  self.histogram.word_size,
+                  self.histogram.max_counter_value)
 
 def _dump_series(start, stop, count):
     if stop <= start + 1:

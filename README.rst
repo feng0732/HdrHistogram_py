@@ -49,8 +49,10 @@ For example to create a histogram that can count values in the [1..3600000] rang
 
 By default counters are 64-bit while 16 or 32-bit counters can be specified (word_size
 option set to 2 or 4 bytes).
-Note that counter overflow is not tested in this version so be careful when using
-smaller counter sizes.
+Counter capacity is enforced: recording, merging (`add()` / `decode_and_add()`) or
+decoding a value that would push any counter past what its word size can hold raises
+`OverflowError`. The failed operation is atomic, the histogram is left exactly as it
+was before the call, so no partial sample is ever counted.
 
 Once created it is easy to add values to a histogram:
 

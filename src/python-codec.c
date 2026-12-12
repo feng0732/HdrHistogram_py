@@ -243,7 +243,14 @@ static PyObject *py_hdr_encode(PyObject *self, PyObject *args) {
         uint64_t value = get_entry(vsrc, index);
         ++index;
 
-        /* max encodable value must fit in 63 bit */
+        /* max encodable positive value: zigzag maps it to 2**63 - 2, which is
+           the largest value an int64_t can hold. Anything above silently
+           wraps and would change the decoded counter (and sample count). */
+        if (value > 0x3FFFFFFFFFFFFFFFULL) {
+            PyErr_SetString(PyExc_OverflowError,
+                            "counter value too large for the V2 zigzag encoding");
+            return NULL;
+        }
         if (value == 0) {
             int64_t zeros = 1;
 
@@ -252,14 +259,8 @@ static PyObject *py_hdr_encode(PyObject *self, PyObject *args) {
                 index++;
             }
             write_index += zig_zag_encode_i64(&dest[write_index], -zeros);
-        }
-        else if (((int64_t) value) < 0) {
-            free(dest);
-            PyErr_SetString(PyExc_OverflowError,
-                            "64-bit overflow - zigzag only supports 63-bit values");
-            return NULL;
         } else {
-            write_index += zig_zag_encode_i64(&dest[write_index], value);
+            write_index += zig_zag_encode_i64(&dest[write_index], (int64_t) value);
         }
     }
     /* write_index is the exact length of the encoded string */
@@ -347,7 +348,8 @@ static PyObject *py_hdr_decode(PyObject *self, PyObject *args) {
             } else {
                 if (value) {
                     if (set_entry(vdst, (int) dst_index, value)) {
-                        PyErr_SetString(PyExc_OverflowError, "Value overflows destination counter size");
+                        PyErr_SetString(PyExc_OverflowError,
+                                        "Value overflows destination counter size");
                         return NULL;
                     }
                     total_count += value;
@@ -379,6 +381,11 @@ static PyObject *py_hdr_decode(PyObject *self, PyObject *args) {
 /**
  * Adds 1 array into the other. Checks for potential overflow before adding.
  * In case of overflow error the destination array is unmodified.
+ *
+ * An optional 5th argument caps the largest value any destination counter may
+ * hold after the addition (defaults to the full unsigned range of the counter
+ * word size). This lets callers enforce limits tighter than the counter itself,
+ * for example the largest value the V2 wire format can represent.
  */
 static PyObject *py_hdr_add_array(PyObject *self, PyObject *args) {
     /* Pointer arguments are parsed into `long long` (8 bytes, always) and
@@ -394,12 +401,16 @@ static PyObject *py_hdr_add_array(PyObject *self, PyObject *args) {
     void *vsrc;
     int max_index;        /* i: entries from 0 to max_index-1 are added */
     int word_size;        /* i: size of each entry in bytes 2,4,8 */
+    unsigned long long max_value = 0;  /* K: optional max counter value */
+    int has_max_value = 0;
     uint64_t total_count = 0;
 
-    if (!PyArg_ParseTuple(args, "LLii",
-                          &vdst_addr, &vsrc_addr, &max_index, &word_size)) {
+    if (!PyArg_ParseTuple(args, "LLii|K",
+                          &vdst_addr, &vsrc_addr, &max_index, &word_size,
+                          &max_value)) {
         return NULL;
     }
+    has_max_value = (args != NULL) && (PyTuple_GET_SIZE(args) > 4);
     vdst = (void *)(uintptr_t)vdst_addr;
     vsrc = (void *)(uintptr_t)vsrc_addr;
     if (vsrc == NULL) {
@@ -417,11 +428,16 @@ static PyObject *py_hdr_add_array(PyObject *self, PyObject *args) {
     if (word_size == sizeof(uint16_t)) {
         uint16_t *src = vsrc;
         uint16_t *dst = vdst;
+        uint64_t limit = has_max_value ? max_value : UINT16_MAX;
         int index;
+        if (limit > UINT16_MAX) {
+            limit = UINT16_MAX;
+        }
         /* check overflow */
         for (index=0; index < max_index; ++index) {
-            uint16_t value = src[index];
-            if (value && (((uint16_t)(dst[index] + value)) < dst[index])) {
+            uint64_t dst_value = dst[index];
+            uint64_t src_value = src[index];
+            if (src_value && ((dst_value + src_value) > limit)) {
                 PyErr_SetString(PyExc_OverflowError, "16-bit overflow");
                 return NULL;
             }
@@ -436,11 +452,16 @@ static PyObject *py_hdr_add_array(PyObject *self, PyObject *args) {
     } else if (word_size == sizeof(uint32_t)) {
         uint32_t *src = vsrc;
         uint32_t *dst = vdst;
+        uint64_t limit = has_max_value ? max_value : UINT32_MAX;
         int index;
+        if (limit > UINT32_MAX) {
+            limit = UINT32_MAX;
+        }
         /* check overflow */
         for (index=0; index < max_index; ++index) {
-            uint32_t value = src[index];
-            if (value && (((uint32_t)(dst[index] + value)) < dst[index])) {
+            uint64_t dst_value = dst[index];
+            uint64_t src_value = src[index];
+            if (src_value && ((dst_value + src_value) > limit)) {
                 PyErr_SetString(PyExc_OverflowError, "32-bit overflow");
                 return NULL;
             }
@@ -455,11 +476,14 @@ static PyObject *py_hdr_add_array(PyObject *self, PyObject *args) {
     } else if (word_size == sizeof(uint64_t)) {
         uint64_t *src = vsrc;
         uint64_t *dst = vdst;
+        uint64_t limit = has_max_value ? max_value : UINT64_MAX;
         int index;
-        /* check overflow */
+        /* check overflow (compare via subtraction to avoid wrapping) */
         for (index=0; index < max_index; ++index) {
-            uint64_t value = src[index];
-            if (value && ((dst[index] + value) < dst[index])) {
+            uint64_t dst_value = dst[index];
+            uint64_t src_value = src[index];
+            if (src_value &&
+                ((dst_value > limit) || (src_value > (limit - dst_value)))) {
                 PyErr_SetString(PyExc_OverflowError, "64-bit overflow");
                 return NULL;
             }
